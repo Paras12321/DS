@@ -125,7 +125,7 @@ async def lifespan(app: FastAPI):
 # =============================================================================
 app = FastAPI(
     title="SmartPick WMS Backend",
-    description="Self-Verifying Warehouse Management System API with SQLite & OpenCV/YOLO Vision Detection",
+    description="Self-Verifying Warehouse Management System API",
     version="1.1.0",
     lifespan=lifespan
 )

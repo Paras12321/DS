@@ -88,18 +88,26 @@ def map_metrics_to_category(fill_pct: float, item_count: int) -> str:
 def _is_full_bin_background_contour(
     bx: int, by: int, bw: int, bh: int, area: float, roi_w: int, roi_h: int
 ) -> bool:
-    """Detects degenerate background/frame contours spanning almost the entire ROI."""
+    """Detects degenerate full-ROI background inversions (>92% solid touching all 4 edges)."""
     total_area = max(1, roi_w * roi_h)
-    touches_left = bx <= 2
-    touches_top = by <= 2
-    touches_right = (bx + bw) >= (roi_w - 2)
-    touches_bottom = (by + bh) >= (roi_h - 2)
-    edges_touched = sum([touches_left, touches_top, touches_right, touches_bottom])
-    if (area / total_area) > 0.85 and edges_touched >= 3:
-        return True
-    if bw >= roi_w * 0.94 and bh >= roi_h * 0.94 and edges_touched == 4:
-        return True
-    return False
+    edges_touched = sum([
+        bx <= 2,
+        by <= 2,
+        (bx + bw) >= (roi_w - 2),
+        (by + bh) >= (roi_h - 2),
+    ])
+    return (area / total_area) > 0.92 and edges_touched == 4
+
+
+def _normalize_working_image(image: np.ndarray, target_width: int = 640) -> np.ndarray:
+    """Normalizes input image width so OpenCV kernels and HUD annotations stay consistent."""
+    h0, w0 = image.shape[:2]
+    if w0 == target_width or w0 <= 0 or h0 <= 0:
+        return image
+    scale = float(target_width) / float(w0)
+    new_h = max(64, int(round(h0 * scale)))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    return cv2.resize(image, (target_width, new_h), interpolation=interp)
 
 
 def run_opencv_occupancy(
@@ -110,16 +118,12 @@ def run_opencv_occupancy(
 ) -> Tuple[str, float, int, List[Dict[str, Any]]]:
     """Zero-training OpenCV foreground occupancy and contour analysis.
 
-    Uses baseline background subtraction when `backend/baselines/{cell_id}.jpg` exists;
-    otherwise uses border-calibrated Otsu/saturation foreground segmentation with
-    morphological cleanup and noise/background contour filtering.
+    Uses Lab chroma + luma baseline subtraction when `backend/baselines/{cell_id}.jpg` exists;
+    otherwise uses border-calibrated Lab chroma + Otsu foreground segmentation.
     """
     roi_h, roi_w = roi.shape[:2]
     total_roi_pixels = max(1, roi_h * roi_w)
     baseline_path = os.path.join(BASELINES_DIR, f"{cell_id}.jpg")
-
-    roi_blur_bgr = cv2.GaussianBlur(roi, (5, 5), 0)
-    roi_gray = cv2.cvtColor(roi_blur_bgr, cv2.COLOR_BGR2GRAY)
 
     used_baseline = False
     mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
@@ -131,67 +135,69 @@ def run_opencv_occupancy(
             base_roi, _ = crop_cell_roi(base_img, padding_ratio=padding_ratio)
             if base_roi.shape[:2] != (roi_h, roi_w):
                 base_roi = cv2.resize(base_roi, (roi_w, roi_h), interpolation=cv2.INTER_AREA)
-            base_blur_bgr = cv2.GaussianBlur(base_roi, (5, 5), 0)
 
-            diff_bgr = cv2.absdiff(roi_blur_bgr, base_blur_bgr)
-            diff_max = np.max(diff_bgr, axis=2)
-            _, mask = cv2.threshold(diff_max, 26, 255, cv2.THRESH_BINARY)
+            r_blur = cv2.GaussianBlur(roi, (7, 7), 0)
+            b_blur = cv2.GaussianBlur(base_roi, (7, 7), 0)
+            r_lab = cv2.cvtColor(r_blur, cv2.COLOR_BGR2LAB).astype(np.int16)
+            b_lab = cv2.cvtColor(b_blur, cv2.COLOR_BGR2LAB).astype(np.int16)
 
-            open_k = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-            close_k = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-            mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_k, iterations=1)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_k, iterations=2)
+            chroma_diff = np.sqrt(
+                (r_lab[:, :, 1] - b_lab[:, :, 1]) ** 2 +
+                (r_lab[:, :, 2] - b_lab[:, :, 2]) ** 2
+            )
+            luma_diff = np.abs(r_lab[:, :, 0] - b_lab[:, :, 0])
+
+            fg = ((chroma_diff > 14.0) | (luma_diff > 34)).astype(np.uint8) * 255
+            open_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+            close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            mask = cv2.morphologyEx(fg, cv2.MORPH_OPEN, open_k, iterations=1)
+            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_k, iterations=1)
             used_baseline = True
 
-    # 2. Fallback: Border-calibrated Otsu + color/saturation segmentation (no baseline)
+    # 2. Fallback: Border-calibrated Lab chroma + Otsu luma segmentation (no baseline)
     if not used_baseline:
-        roi_hsv = cv2.cvtColor(roi_blur_bgr, cv2.COLOR_BGR2HSV)
+        roi_blur = cv2.GaussianBlur(roi, (5, 5), 0)
+        roi_gray = cv2.cvtColor(roi_blur, cv2.COLOR_BGR2GRAY)
+        roi_lab = cv2.cvtColor(roi_blur, cv2.COLOR_BGR2LAB).astype(np.int16)
+
         luma_spread = float(np.percentile(roi_gray, 96) - np.percentile(roi_gray, 4))
-        sat_p96 = float(np.percentile(roi_hsv[:, :, 1], 96))
+        a_std = float(np.std(roi_lab[:, :, 1]))
+        b_std = float(np.std(roi_lab[:, :, 2]))
 
-        # Low-contrast empty bin guard (avoids amplifying subtle floor shading with Otsu)
-        if luma_spread < 20.0 and sat_p96 < 40.0:
-            mask = np.zeros((roi_h, roi_w), dtype=np.uint8)
-        else:
-            # Sample outer 4% border ring inside ROI to estimate floor brightness & color
-            bw_margin = max(4, int(roi_w * 0.04))
-            bh_margin = max(4, int(roi_h * 0.04))
-            border_samples = np.concatenate([
-                roi_gray[:bh_margin, :].ravel(),
-                roi_gray[-bh_margin:, :].ravel(),
-                roi_gray[:, :bw_margin].ravel(),
-                roi_gray[:, -bw_margin:].ravel(),
-            ])
-            floor_luma = float(np.median(border_samples))
+        bm_w = max(3, int(roi_w * 0.02))
+        bm_h = max(3, int(roi_h * 0.02))
+        border_lab = np.concatenate([
+            roi_lab[:bm_h, :].reshape(-1, 3),
+            roi_lab[-bm_h:, :].reshape(-1, 3),
+            roi_lab[:, :bm_w].reshape(-1, 3),
+            roi_lab[:, -bm_w:].reshape(-1, 3),
+        ], axis=0)
+        floor_l = float(np.median(border_lab[:, 0]))
+        floor_a = float(np.median(border_lab[:, 1]))
+        floor_b = float(np.median(border_lab[:, 2]))
+        floor_l_std = float(np.std(border_lab[:, 0]))
 
+        chroma_dist = np.sqrt(
+            (roi_lab[:, :, 1] - floor_a) ** 2 +
+            (roi_lab[:, :, 2] - floor_b) ** 2
+        )
+        chroma_mask = (chroma_dist > 18.0).astype(np.uint8) * 255
+
+        if luma_spread >= 20.0 and floor_l_std < 28.0:
             otsu_thresh, otsu_bright = cv2.threshold(
                 roi_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
             )
+            luma_mask = otsu_bright if floor_l <= otsu_thresh else cv2.bitwise_not(otsu_bright)
+            combined = cv2.bitwise_or(luma_mask, chroma_mask)
+        elif a_std > 6.0 or b_std > 6.0:
+            combined = chroma_mask
+        else:
+            combined = np.zeros((roi_h, roi_w), dtype=np.uint8)
 
-            # Choose polarity relative to floor so dark floors don't invert into full-ROI blobs
-            if floor_luma <= otsu_thresh:
-                luma_mask = otsu_bright
-            else:
-                luma_mask = cv2.bitwise_not(otsu_bright)
-
-            # Also include high-contrast color distance from median floor BGR (catches mid-tone colored boxes)
-            border_bgr = np.concatenate([
-                roi_blur_bgr[:bh_margin, :].reshape(-1, 3),
-                roi_blur_bgr[-bh_margin:, :].reshape(-1, 3),
-                roi_blur_bgr[:, :bw_margin].reshape(-1, 3),
-                roi_blur_bgr[:, -bw_margin:].reshape(-1, 3),
-            ], axis=0)
-            floor_bgr = np.median(border_bgr, axis=0).astype(np.int16)
-            color_dist = np.max(np.abs(roi_blur_bgr.astype(np.int16) - floor_bgr), axis=2).astype(np.uint8)
-            _, color_mask = cv2.threshold(color_dist, 30, 255, cv2.THRESH_BINARY)
-
-            combined = cv2.bitwise_or(luma_mask, color_mask)
-
-            # Open with 3x3 to sever thin bridges between neighboring items, then mild close to fill interiors
-            open_k = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-            close_k = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-            mask = cv2.morphologyEx(combined, cv2.MORPH_OPEN, open_k, iterations=1)
-            mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_k, iterations=1)
+        open_k = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+        close_k = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+        mask = cv2.morphologyEx(combined, cv2.MORPH_OPEN, open_k, iterations=1)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_k, iterations=1)
 
     # Find contours representing individual inventory items
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -205,7 +211,7 @@ def run_opencv_occupancy(
         if area < min_item_area:
             continue
         bx, by, bw, bh = cv2.boundingRect(cnt)
-        if _is_full_bin_background_contour(bx, by, bw, bh, area, roi_w, roi_h):
+        if not used_baseline and _is_full_bin_background_contour(bx, by, bw, bh, area, roi_w, roi_h):
             continue
         item_count += 1
         valid_contours.append(cnt)
@@ -320,6 +326,7 @@ def detect_quantity_category(
         logger.info(f"Generating synthetic frame for Cell {cell_id} ({expected_category})")
         image = generate_synthetic_cell_frame(cell_id, expected_category)
 
+    image = _normalize_working_image(image, target_width=640)
     roi, roi_coords = crop_cell_roi(image, padding_ratio=padding_ratio)
     x1, y1, x2, y2 = roi_coords
 
@@ -350,11 +357,11 @@ def detect_quantity_category(
 
     # Draw Top HUD Telemetry Banner
     h_img, w_img = annotated.shape[:2]
-    cv2.rectangle(annotated, (0, 0), (w_img, 38), (15, 20, 28), -1)
-    hud_text = f"SmartPick Vision | Cell: {cell_id} | Cat: {observed_category} | Fill: {fill_pct:.1f}% | Count: {detected_count} | Mode: {method.upper()}"
+    cv2.rectangle(annotated, (0, 0), (w_img, 36), (15, 20, 28), -1)
+    hud_text = f"Cell: {cell_id} | Cat: {observed_category} | Fill: {fill_pct:.1f}% | Items: {detected_count} | OpenCV"
     cv2.putText(
         annotated, hud_text,
-        (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (240, 245, 255), 1, cv2.LINE_AA
+        (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (240, 245, 255), 1, cv2.LINE_AA
     )
 
     # 5. Save latest processed capture
